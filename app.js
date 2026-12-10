@@ -14,7 +14,8 @@ import * as gh from "./github.js";
 import { FORMS, NEW_VERSION, check, subject } from "./forms.js";
 import { memberUri, memberLink, explorerLink, canonicalUri, originatorOf, shortForms, ownerShown, foreignName,
          grouped, continuation, branchLabel } from "./archive.js";
-import { readArchive, headFiles, awaitRequest, baseUrl } from "./load.js";
+import { readArchive, readStorage, headFilesWith, repoReader, storageReader, awaitRequest, baseUrl } from "./load.js";
+import * as wp from "./wordpress.js";
 import { render } from "./markdown.js";
 import { tokenSource } from "./session.js";
 import * as direct from "./direct.js";
@@ -30,6 +31,9 @@ const WALLET = "opensheaf-manager-wallet:";
 const WALLETS = "opensheaf-manager-wallets";
 const ACTING = "opensheaf-manager-acting:";
 const COMPACT = "opensheaf-manager-compact";
+// the site this tab asked WordPress to connect, while the person is on its
+// authorisation page: { site, api }; an answer for another site is refused
+const SITE_ASKED = "opensheaf-manager-wordpress-asked";
 const FOLDED = "opensheaf-manager-folded:";
 const compact = () => pref(COMPACT) === "yes";
 // collections opened or closed by hand in this tab, kept when the page is drawn again
@@ -50,6 +54,8 @@ const state = {
   auth: null,        // { access_token, refresh_token?, expires_at?, kind: "app" | "pat" }
   user: null,
   repo: null,        // "owner/name"
+  site: null,        // or an archive on a WordPress site (wordpress.js): { conn, client, storage }, repo then null
+  siteTyped: "",     // a site's address given by the plugin's settings page (?wordpress=), for the form
   settings: null,    // osheaf.json
   lines: [],         // the lines of opensheaf.json with a label: { id, kind, name, owner, label, status }
   layout: "",        // the storage layout, from opensheaf.json
@@ -75,7 +81,15 @@ const state = {
   titles: new Map(), // label -> { title, arxiv, versions (the latest document version) }: the papers' titles, read after the archive   // a promise while the popup of the passkey is open
 };
 
-const viaWorkflow = () => pref(VIA_WORKFLOW) === "yes";
+// An archive on a WordPress site has no workflow: its changes are written directly.
+const viaWorkflow = () => !state.site && pref(VIA_WORKFLOW) === "yes";
+
+// A change written: a commit of a repository, or a revision of the archive on a site.
+function changeName(c) {
+  if (c && c.sha) return `commit ${c.sha.slice(0, 7)}`;
+  if (c && Number.isInteger(c.revision)) return `revision ${c.revision} of the archive on the site`;
+  return "";
+}
 
 
 // --- small DOM helpers --------------------------------------------------------
@@ -294,6 +308,8 @@ async function afterSignIn() {
   state.user = await gh.whoAmI(await token());
   saveAuth();
   await showRepositories();
+  const conn = wp.kept(sessionStorage);
+  if (conn) { await openSite(conn); return; }
   const repo = repoInAddress();
   if (repo) await openArchive(repo);
 }
@@ -307,6 +323,7 @@ async function afterSignIn() {
 function signOut({ quiet = false } = {}) {
   state.keys.forget();
   forgetPending();
+  forgetSite();
   const auth = state.auth;
   state.auth = state.user = state.repo = null;
   saveAuth();
@@ -364,7 +381,8 @@ function showSignIn() {
       try { await afterSignIn(); message("info"); }
       catch (e) { state.auth = null; message("bad", `The token does not work: ${e.message}`); }
     } }, patInput, el("button", { type: "submit" }, "Use the token")),
-    el("p", { class: "small muted" }, "The token is kept in this tab only, and forgotten when it is closed."));
+    el("p", { class: "small muted" }, "The token is kept in this tab only, and forgotten when it is closed."),
+    siteForm());
 }
 
 // --- choosing the archive ---------------------------------------------------------
@@ -396,14 +414,150 @@ async function showRepositories() {
       "The app is not installed on any repository yet: ",
       el("a", { href: install }, "install it on your archive's repository"), ".") : null,
     installations ? el("p", { class: "small muted" }, "Only repositories where the app is installed are listed. ",
-      el("a", { href: install }, "Manage the installation"), ".") : null);
+      el("a", { href: install }, "Manage the installation"), ".") : null,
+    siteForm());
+}
+
+// The form that connects an archive on a WordPress site: after the GitHub
+// sign-in (the key wallets are on GitHub), or before it, to read the archive.
+function siteForm() {
+  const siteInput = el("input", { id: "site-typed", placeholder: "https://example.org/", value: state.siteTyped,
+                                  "aria-label": "Address of a WordPress site" });
+  return [
+    el("form", { class: "controls", onsubmit: (ev) => { ev.preventDefault(); connectSite(siteInput.value); } },
+      el("span", { class: "muted" }, "or an archive on a WordPress site"), siteInput,
+      el("button", { type: "submit" }, "Connect")),
+    el("p", { class: "small muted" }, "The site needs the OpenSheaf plugin. You approve the connection on the site, " +
+      "logged in as the user made for the manager; the password WordPress then gives this page is kept in this tab " +
+      "only, and revoked when you disconnect or sign out. The keys that sign come from your key wallets on GitHub: " +
+      "sign in with GitHub to reach them.")];
+}
+
+// --- an archive on a WordPress site ---------------------------------------------
+
+// Connecting: the site's routes found, then the person sent to WordPress's
+// page that authorises applications, which comes back here (siteReturn).
+async function connectSite(typed) {
+  try {
+    message("info", "Looking at the site ...");
+    const found = await wp.discover(typed);
+    try {
+      sessionStorage.setItem(SITE_ASKED, JSON.stringify({ site: found.site, api: found.api }));
+    } catch (_) {
+      throw new Error("this browser keeps nothing for the tab (sessionStorage), which the connection needs");
+    }
+    location.assign(wp.authorizeUrl(found, location.origin + location.pathname));
+  } catch (e) { message("bad", `The site cannot be connected: ${e.message}`); }
+}
+
+// The answer of WordPress, in this page's address: taken out of it at once,
+// and accepted only for the site this tab asked to connect (a link made by
+// someone else, with a password of theirs, connects nothing). The password's
+// uuid is read, to revoke it at the end. Gives the connection, or null.
+async function siteReturn() {
+  const back = wp.fromReturn(location.href);
+  if (!back) return null;
+  history.replaceState(null, "", back.clean);
+  let asked = null;
+  try {
+    asked = JSON.parse(sessionStorage.getItem(SITE_ASKED) || "null");
+    sessionStorage.removeItem(SITE_ASKED);
+  } catch (_) { asked = null; }
+  if (back.rejected) { message("info", "The site was not connected: the connection was not approved."); return null; }
+  if (!asked || asked.site !== back.site) {
+    message("bad", "This page did not ask to connect that site: nothing was connected. Connect a site from the form.");
+    return null;
+  }
+  const conn = { site: asked.site, api: asked.api, login: back.login, password: back.password, uuid: null };
+  conn.uuid = await wp.introspect(conn);
+  wp.keep(sessionStorage, conn);
+  return conn;
+}
+
+// The site's password revoked at the site and forgotten here (application
+// passwords never expire).
+function forgetSite() {
+  const conn = (state.site && state.site.conn) || wp.kept(sessionStorage);
+  wp.keep(sessionStorage, null);
+  state.site = null;
+  if (conn) wp.revoke(conn).then((done) => {
+    if (!done) message("info", `The password of this page could not be revoked at ${conn.site}: remove it from your ` +
+      "profile there (Application Passwords).");
+  });
+}
+
+function disconnectSite() {
+  state.keys.forget();
+  forgetPending();
+  forgetSite();
+  show("#archive");
+  show("#form");
+  showDock(false);
+  showRepositories().catch(() => {});
+  message("info", "The site is disconnected, and the password of this page revoked there.");
+}
+
+function resetPlace() {
+  state.pending.clear();
+  stopWatchingSite();
+  messageLog.length = 0;
+  state.titles.clear();
+  showHistory();
+  state.cache = new Map();
+  state.signers = null;
+  state.signersBy = new Map();
+  state.wallets = { chosen: "", owners: new Map(), selected: new Map(), next: null, open: false };
+  // keys unlocked for another archive are not carried over to this one
+  state.keys.forget();
+}
+
+async function openSite(conn) {
+  if (!state.site || state.site.conn.site !== conn.site) resetPlace();
+  state.repo = null;
+  state.ref = "";
+  state.site = { conn, client: wp.client(conn), storage: null };
+  setRepoInAddress("");
+  show("#form");
+  show("#archive", el("p", { class: "loading" }, `Reading the archive on ${conn.site} ...`));
+  message("info");
+  try {
+    await readSite();
+  } catch (e) {
+    show("#archive", el("p", { class: "notice bad" }, `Could not read the archive on ${conn.site}: ${e.message}`),
+      el("p", {}, el("button", { onclick: disconnectSite }, "Disconnect the site")));
+  }
+}
+
+// The archive on the site read again (after a change), and shown.
+async function readSite() {
+  const place = state.site;
+  const storage = await wp.open(place.conn, { cache: state.cache });
+  if (state.site !== place) return;
+  place.storage = storage;
+  const a = await readStorage(storage);
+  if (state.site !== place) return;
+  apply(a);
+  if (a.empty) { showSiteEmpty(); return; }
+  showArchive();
+  loadTitles(null, null);
+}
+
+function showSiteEmpty() {
+  const site = state.site.conn.site;
+  show("#archive",
+    el("div", { class: "notice warn" },
+      el("p", {}, el("strong", {}, `The archive on ${site} is empty. `),
+        "Setting an archive up on a WordPress site from this page is not done yet. Make it with osheaf " +
+        "(osheaf init, with the archive's address on the site as its base URL), and copy its folder into the " +
+        "plugin's data folder on the server (archive/), then connect the site again."),
+      el("p", {}, el("button", { onclick: disconnectSite }, "Disconnect the site"))));
 }
 
 // --- reading the archive -------------------------------------------------------
 
 // The archive as read (load.js) becomes the page's state.
 function apply(a) {
-  state.warnings = accessWarnings(state.repo, a.meta);
+  state.warnings = state.site ? [] : accessWarnings(state.repo, a.meta);
   state.hasWorkflow = a.hasWorkflow;
   state.settings = a.settings;
   state.lines = a.lines;
@@ -420,19 +574,8 @@ function apply(a) {
 async function openArchive(repo) {
   if (!gh.isRepo(repo)) { message("bad", `${repo} is not a repository's name (owner/repository).`); return; }
   const again = state.repo === repo && $("#archive").childElementCount > 0;
-  if (state.repo !== repo) {
-    state.pending.clear();
-    stopWatchingSite();
-    messageLog.length = 0;
-    state.titles.clear();
-    showHistory();
-    state.cache = new Map();
-    state.signers = null;
-    state.signersBy = new Map();
-    state.wallets = { chosen: "", owners: new Map(), selected: new Map(), next: null, open: false };
-    // keys unlocked for another archive are not carried over to this one
-    state.keys.forget();
-  }
+  if (state.site) forgetSite();
+  if (state.repo !== repo) resetPlace();
   state.repo = repo;
   state.ref = "";
   setRepoInAddress(repo);
@@ -1040,12 +1183,15 @@ function titleOf(o) {
 
 async function loadTitles(t, repo) {
   const at = state.ref ? { ref: state.ref } : {};
+  const place = state.site;
+  const reader = place ? storageReader(place.storage) : repoReader(t, repo, at);
+  const moved = () => state.repo !== repo || state.site !== place;
   let branches = false;
   for (const o of docs().slice(0, 60)) {
     try {
-      const [dc, obj, genesis] = await headFiles(t, repo, o, state.layout,
-        ["datacite.json", "object.json", "genesis.json"], at);
-      if (state.repo !== repo) return;
+      const [dc, obj, genesis] = await headFilesWith(reader, o, state.layout,
+        ["datacite.json", "object.json", "genesis.json"]);
+      if (moved()) return;
       const originator = originatorOf(genesis, o);
       if (originator) {
         state.originators.set(`${o.name}:${o.owner}`, originator);
@@ -1060,7 +1206,7 @@ async function loadTitles(t, repo) {
       const cell = document.querySelector(`[data-title="${CSS.escape(o.label)}"]`);
       if (cell) cell.replaceChildren(...titleOf(o));
     } catch (_) { /* a title is a convenience */ }
-    if (state.repo !== repo) return;
+    if (moved()) return;
   }
   // the branches, now known, listed under their lines
   if (branches || hosted().length > 1) showArchive();
@@ -1089,7 +1235,7 @@ function docs() {
 function showArchive() {
   const s = state.settings;
   const parts = [...state.warnings];
-  if (!state.hasWorkflow) parts.push(el("div", { class: "notice warn" },
+  if (!state.hasWorkflow && !state.site) parts.push(el("div", { class: "notice warn" },
     el("strong", {}, "Warning. "),
     "This repository has no workflow to carry out the manager's requests " +
     "(.github/workflows/from-request.yml). Bring its .github/ folder up to date from the ",
@@ -1110,7 +1256,9 @@ function showArchive() {
     el("h2", {}, s.name),
     el("p", { class: "facts" }, /^https:\/\//.test(s.baseUrl || "") ? el("a", { href: s.baseUrl }, s.baseUrl) : s.baseUrl, " · ",
        el("a", { href: explorer }, "open in the Explorer"), " · ",
-       el("a", { href: `https://github.com/${state.repo}` }, state.repo)),
+       state.site ? [el("a", { href: state.site.conn.site }, state.site.conn.site), " ",
+                     el("button", { class: "small", onclick: disconnectSite }, "Disconnect")]
+         : el("a", { href: `https://github.com/${state.repo}` }, state.repo)),
     s.owner ? el("p", { class: "small muted" }, "Default owner ",
       el("a", { href: explorerLink(s.baseUrl, { owner: s.owner }), title: `${s.owner}: its key log, in the Explorer` },
          el("code", {}, ownerShown(s.owner, state.lines, state.short))),
@@ -1250,7 +1398,8 @@ const ownersList = (list) => list.map((o, i) => [i ? (i === list.length - 1 ? " 
 // setup of a wallet reads.
 async function signersFor(owner) {
   if (!state.signersBy.has(owner)) {
-    const got = await direct.signersOf({ gh: ghCore(), repo: state.repo, cache: state.cache, settings: state.settings, owner });
+    const got = await direct.signersOf({ gh: ghCore(), repo: state.repo, site: state.site && state.site.client,
+                                         cache: state.cache, settings: state.settings, owner });
     state.signersBy.set(owner, got);
   }
   const got = state.signersBy.get(owner);
@@ -1369,7 +1518,9 @@ async function walletChanged(w, commit = "") {
   const known = state.wallets.owners.get(w);
   if (known && !known.loading) heldBefore.set(w, new Set(known.list.map((x) => x.owner)));
   state.wallets.owners.delete(w);
-  if (commit) {
+  if (commit && state.site) {
+    try { await readSite(); return; } catch (_) { /* drawn below with what the page has */ }
+  } else if (commit) {
     try {
       const a = await readArchive(await token(), repo, { ref: commit });
       refreshArchive(repo, a, commit);
@@ -1389,8 +1540,10 @@ function signingPanel() {
   const choose = (workflow) => { pref(VIA_WORKFLOW, workflow ? "yes" : ""); showArchive(); };
   const mode = (value, text, checked) => el("label", { class: checked ? "on" : "" },
     el("input", { type: "radio", name: "write-mode", value, checked, onchange: () => choose(value === "workflow") }), text);
-  const modes = el("div", { class: "modes", role: "radiogroup", "aria-label": "How the changes are written" },
-    mode("direct", "Write directly", !viaWf), mode("workflow", "Through the workflow", viaWf));
+  const modes = state.site ? el("p", { class: "small muted" }, "Changes are carried out and signed in this page, and " +
+      "written to the site through its OpenSheaf plugin.")
+    : el("div", { class: "modes", role: "radiogroup", "aria-label": "How the changes are written" },
+      mode("direct", "Write directly", !viaWf), mode("workflow", "Through the workflow", viaWf));
   const how = (...content) => el("details", { class: "how small muted" }, el("summary", {}, "How it works"), ...content);
   let body;
   if (viaWf) {
@@ -1575,14 +1728,15 @@ async function recordWalletIfNone(w) {
   if (!s || !owner || !setup.state || !setup.state.there.length) return "";
   if (core.walletHints(s.keys, owner).includes(w)) return "";
   try {
-    const got = await direct.recordWallet({ gh: ghCore(), repo: state.repo, owner, wallet: w, cache: state.cache });
+    const got = await direct.recordWallet({ gh: ghCore(), repo: state.repo, site: state.site && state.site.client,
+                                            owner, wallet: w, cache: state.cache });
     if (got.recorded) {
       const keys = s.keys && typeof s.keys === "object" ? s.keys : {};
       const mine = keys[owner] && typeof keys[owner] === "object" ? keys[owner] : {};
       s.keys = { ...keys, [owner]: { ...mine, wallets: [...(Array.isArray(mine.wallets) ? mine.wallets : []), w] } };
-      const sha = got.commit && got.commit.sha || String(got.commit || "");
-      message("ok", `${w} is now recorded in the archive's osheaf.json as a key wallet of ${ownerText(owner)} (commit ` +
-        `${sha.slice(0, 7)}), so that osheaf and this page look for its keys there.`);
+      const sha = got.commit && got.commit.sha ? got.commit.sha : state.site ? "site" : String(got.commit || "");
+      message("ok", `${w} is now recorded in the archive's osheaf.json as a key wallet of ${ownerText(owner)} (` +
+        `${changeName(got.commit) || `commit ${sha.slice(0, 7)}`}), so that osheaf and this page look for its keys there.`);
       return sha;
     }
   } catch (e) {
@@ -1972,13 +2126,14 @@ async function finishNewKey(st, typed) {
   try {
     if (!p.committed) {
       try {
-        await direct.commitNewKey({ gh: ghCore(), repo, pending: p, state: st, settings: s, cache: state.cache, typed,
+        await direct.commitNewKey({ gh: ghCore(), repo, site: state.site && state.site.client, pending: p, state: st,
+                                    settings: s, cache: state.cache, typed,
                                     progress: (x) => message("info", say[x] || x) });
       } catch (e) {
         message("bad", `Nothing was committed: ${e.message}.`);
         return;
       }
-      watchSite(repo, p.committed.commit.sha);
+      if (!state.site) watchSite(repo, p.committed.commit.sha);
     }
     const number = p.committed.number, did = p.current.did;
     message("info", "Committed; putting the new current key in the wallet ...");
@@ -1997,7 +2152,7 @@ async function finishNewKey(st, typed) {
       const signers = await signersFor(s.owner);
       setup.state = await direct.setupState({ gh: ghCore(), archiveRepo: repo, settings: s, wallet: st.wallet.name,
                                               signers });
-      await walletChanged(st.wallet.name, p.committed.commit.sha);
+      await walletChanged(st.wallet.name, p.committed.commit.sha || "site");
     } catch (_) { /* read again when the page is */ }
   } finally {
     setup.busy = false;
@@ -2095,14 +2250,16 @@ function runUnlock(wallet, planned) {
 async function writeDirectly(name, fields, files, typed, what, acting = null) {
   const repo = state.repo;
   const started = performance.now();
+  const place = state.site;
   const say = { reading: "Reading the archive ...", "carrying out": `Carrying out: ${what} ...`,
-                committing: "Signed; committing to the repository ..." };
+                committing: place ? "Signed; writing to the site ..." : "Signed; committing to the repository ..." };
   let res;
   try {
-    res = await direct.write({ gh: ghCore(), repo, operation: name, fields, files, keys: state.keys, acting,
-                               settings: state.settings, cache: state.cache, progress: (p) => message("info", say[p] || p) });
+    res = await direct.write({ gh: ghCore(), repo, site: place && place.client, operation: name, fields, files,
+                               keys: state.keys, acting, settings: state.settings, cache: state.cache,
+                               progress: (p) => message("info", say[p] || p) });
   } catch (e) {
-    message("bad", `The change could not be written: ${e.message}`, el("p", {},
+    message("bad", `The change could not be written: ${e.message}`, place ? null : el("p", {},
       el("button", { onclick: () => sendRequest(name, fields, files, typed, what) }, "Send it to the workflow instead")));
     return;
   }
@@ -2113,6 +2270,15 @@ async function writeDirectly(name, fields, files, typed, what, acting = null) {
     return;
   }
   const seconds = ((performance.now() - started) / 1000).toFixed(1);
+  if (place) {
+    show("#form");
+    try { await readSite(); } catch (_) { await openSite(place.conn); }
+    if (state.site !== place) return;
+    message("ok", render(res.message), el("p", { class: "small muted" },
+      `Written in ${seconds} s, signed in this page: ${changeName(res.commit)}, on `, el("a", { href: place.conn.site }, place.conn.site),
+      " at once."));
+    return;
+  }
   watchSite(repo, res.commit.sha);
   show("#form");
   try {
@@ -2461,6 +2627,10 @@ const HOW = { page: "signed in this page", workflow: "by the archive's workflow"
 
 async function showResults() {
   const box = $("#requests");
+  if (box && state.site) {
+    show(box, el("p", { class: "muted" }, "The changes of an archive on a WordPress site are not listed here yet."));
+    return;
+  }
   if (!box || !state.repo) return;
   const repo = state.repo;
   const nodes = [...state.pending.entries()].map(([id, p]) => el("div", { class: "result pending" },
@@ -2512,12 +2682,25 @@ async function start() {
     return;
   }
   initDock();
+  // the address of a site, from the plugin's settings page
+  const given = new URL(location.href);
+  if (given.searchParams.has("wordpress")) {
+    state.siteTyped = given.searchParams.get("wordpress") || "";
+    given.searchParams.delete("wordpress");
+    history.replaceState(null, "", given.pathname + (given.searchParams.toString() ? `?${given.searchParams}` : "") + given.hash);
+  }
+  try { await siteReturn(); }
+  catch (e) { message("bad", `The site could not be connected: ${e.message}`); }
   try { state.auth = JSON.parse(sessionStorage.getItem(KEY) || "null"); } catch (_) { state.auth = null; }
   if (state.auth) {
     try { await afterSignIn(); return; }
     catch (_) { state.auth = null; saveAuth(); }
   }
   showSignIn();
+  // a site connected without the GitHub sign-in: its archive is read; the
+  // key wallets wait for the sign-in
+  const conn = wp.kept(sessionStorage);
+  if (conn) await openSite(conn);
 }
 
 start();

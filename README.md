@@ -172,6 +172,40 @@ for it yet is recorded in `osheaf.json` as a hint for that owner:
 "Unlock with your passkey" then works as above, and `osheaf key pull` and
 `osheaf key unlock` take the same files.
 
+## An archive on a WordPress site
+
+An archive may also be kept on a WordPress site, by the
+[OpenSheaf plugin](https://github.com/opensheaf/wordpress) (the design is
+`drafts/wordpress.md` of the specification's repository). The site keeps
+the archive's files and serves them; the page carries each change out and
+signs it as above, and writes it through the plugin's routes as **one
+operation** (the files staged, then moved into place in an order that never
+shows a reader a version without its files or its signatures; if the
+archive changed meanwhile, the operation is carried out again on the new
+state). The keys never reach the site. There is no workflow: changes are
+always written directly, and are on the site at once.
+
+**Connecting a site.** Under the repositories (or before signing in with
+GitHub), "or an archive on a WordPress site": the page finds the site's
+REST API and checks that the plugin is active there, then sends you to
+WordPress's own page that authorises applications (log in there as the
+user made for the manager, with the role *OpenSheaf Manager*, and
+approve). WordPress makes an application password for this page, and
+comes back here with it in the address; the page takes it out of the
+address at once, and accepts it only for the site this tab asked to
+connect (a link made by someone else, with a password of theirs, connects
+nothing). The password is kept in this tab only (`sessionStorage`), as the
+GitHub token, and is **revoked at the site** when you disconnect or sign
+out (application passwords never expire; one the site could not revoke is
+removed from your profile there). The plugin accepts this password on its
+own routes only. The plugin's settings page links here with the site's
+address filled in.
+
+The keys still come from key wallets on GitHub: sign in with GitHub to
+reach them. Not yet on a WordPress site: setting a new archive up (make it
+with `osheaf init` and copy it into the plugin's data folder), the list of
+changes under Activity, and wallets kept elsewhere than on GitHub.
+
 ## Requests to the workflow
 
 The other way, kept for archives whose owners have no wallet or no
@@ -356,6 +390,10 @@ wallet: give it the wallet's repository too (Contents: read).
   one passkey opens both), the popup of the passkey, setting a wallet up
   for an owner, a new archive and its owner made in the page, and an
   operation carried out and committed for the acting owner.
+- `wordpress.js`: an archive on a WordPress site: the site's address, its
+  REST API and the plugin found, WordPress's authorisation and its answer,
+  the connection kept for the tab, the password's uuid and its revocation;
+  the archive read and written through opensheaf-js's `WordPressStorage`.
 - `zip.js`: a zip of text files, stored, for the rotation-key files saved
   at once.
 - `pages.js`: after each commit, whether GitHub Pages has published the

@@ -7,17 +7,39 @@
 import * as gh from "./github.js";
 import { lines, objectPath, originatorOf, shortForms } from "./archive.js";
 
+// What the reading needs of where the archive is: JSON(path) and TEXT(path)
+// (null for no file), LIST(path) (the entries of a folder, [{ name }], [] for
+// none). Over a repository, with the reading options of github.js (ref,
+// fresh, fetchImpl); or over a storage of opensheaf-js (an archive on a
+// WordPress site, wordpress.js).
+export function repoReader(t, repo, o = {}) {
+  return { json: (p) => gh.readJSON(t, repo, p, o), text: (p) => gh.readText(t, repo, p, o),
+           list: (p) => gh.listDir(t, repo, p, o) };
+}
+
+export function storageReader(storage) {
+  const text = async (p) => {
+    const b = await storage.read(p);
+    return b === null ? null : new TextDecoder().decode(b);
+  };
+  return { text, json: async (p) => { const x = await text(p); return x === null ? null : JSON.parse(x); },
+           list: async (p) => (await storage.list(p)) || [] };
+}
+
 // Several files of the head version of a line (an entry of the discovery
-// document), its inventory read once. `o` holds the reading options of
-// github.js (ref, fresh, fetchImpl).
+// document), its inventory read once.
 export async function headFiles(t, repo, line, layout, names, o = {}) {
+  return headFilesWith(repoReader(t, repo, o), line, layout, names);
+}
+
+export async function headFilesWith(r, line, layout, names) {
   const dir = await objectPath(line, layout);
-  const inv = await gh.readJSON(t, repo, `${dir}/inventory.json`, o);
+  const inv = await r.json(`${dir}/inventory.json`);
   if (!inv) return names.map(() => null);
   const st = inv.versions[inv.head].state;
   return Promise.all(names.map((name) => {
     const digest = Object.keys(st).find((d) => st[d].includes(name));
-    return digest ? gh.readJSON(t, repo, `${dir}/${inv.manifest[digest][0]}`, o) : null;
+    return digest ? r.json(`${dir}/${inv.manifest[digest][0]}`) : null;
   }));
 }
 
@@ -28,11 +50,15 @@ export async function headFiles(t, repo, line, layout, names, o = {}) {
 // archive without pages (as opensheaf-py's listed_objects); a page that
 // cannot be read, or whose path is not below the document, is left out.
 export async function withPages(t, repo, disc, o = {}) {
+  return withPagesWith(repoReader(t, repo, o), disc);
+}
+
+async function withPagesWith(r, disc) {
   if (!disc || typeof disc !== "object" || !Object.prototype.hasOwnProperty.call(disc, "objectPages")) return disc;
   const below = (p) => typeof p === "string" && p.endsWith(".json") && !p.startsWith("/") && !p.includes("\\") &&
     !p.split("/")[0].includes(":") && p.split("/").every((x) => x !== "" && x !== "." && x !== "..");
   const paths = Array.isArray(disc.objectPages) ? disc.objectPages.filter(below) : [];
-  const pages = await Promise.all(paths.map((p) => gh.readJSON(t, repo, p, o).catch(() => null)));
+  const pages = await Promise.all(paths.map((p) => r.json(p).catch(() => null)));
   return { ...disc, objects: pages.flatMap((p) => (p && Array.isArray(p.objects) ? p.objects : [])) };
 }
 
@@ -50,20 +76,42 @@ export async function readArchive(t, repo, o = {}) {
     return out;
   }
   out.hasWorkflow = (await gh.readText(t, repo, ".github/workflows/from-request.yml", o)) !== null;
-  out.settings = await gh.readJSON(t, repo, "osheaf.json", o);
   out.secret = await gh.secretExists(t, repo, "OPENSHEAF_SIGNING_KEY", o.fetchImpl);
+  await readLines(repoReader(t, repo, o), out);
+  if (!out.settings) {
+    out.keyLog = (await gh.readText(t, repo, "key-log/inventory.json", o)) !== null;
+    out.base = await baseUrl(t, repo, o.fetchImpl);
+  }
+  return out;
+}
+
+// An archive read through a storage (an archive on a WordPress site): what
+// readArchive gives, without what belongs to a repository (its workflows,
+// secrets, Pages). An archive with no osheaf.json is `empty`.
+export async function readStorage(storage) {
+  const out = { meta: null, empty: false, hasWorkflow: false, settings: null, lines: [], layout: "",
+                collections: [], catalogues: [], originators: new Map(), secret: null, keyLog: false,
+                base: null, short: shortForms({}) };
+  await readLines(storageReader(storage), out);
+  if (!out.settings) out.empty = true;
+  return out;
+}
+
+// The settings, the lines, the collections and the owner catalogues.
+async function readLines(r, out) {
+  out.settings = await r.json("osheaf.json");
   if (out.settings) {
-    const disc = await withPages(t, repo, await gh.readJSON(t, repo, "opensheaf.json", o), o);
+    const disc = await withPagesWith(r, await r.json("opensheaf.json"));
     out.lines = lines(disc);
     out.short = shortForms(disc);
     out.layout = (disc && disc.storageLayout) || "";
-    const labels = (await gh.listDir(t, repo, "collections", o))
+    const labels = (await r.list("collections"))
       .filter((f) => f.name.endsWith(".yaml")).map((f) => f.name.replace(/\.yaml$/, ""));
     out.collections = (await Promise.all(labels.map(async (label) => {
       const line = out.lines.find((x) => x.label === label);
       if (!line) return null;      // a list not synced yet
-      const [members, dc, genesis] = await headFiles(t, repo, line, out.layout,
-        ["members.json", "datacite.json", "genesis.json"], o);
+      const [members, dc, genesis] = await headFilesWith(r, line, out.layout,
+        ["members.json", "datacite.json", "genesis.json"]);
       const originator = originatorOf(genesis, line);
       if (originator) out.originators.set(`${line.name}:${line.owner}`, originator);
       return { label, name: line.name, owner: line.owner, originator,
@@ -77,16 +125,12 @@ export async function readArchive(t, repo, o = {}) {
       const m = /^sheaf:([^:]+):([^:/]+)$/.exec((e && e.catalogue) || "");
       const line = m && out.lines.find((x) => x.name === m[1] && x.owner === m[2]);
       if (!line) return null;
-      const [members, dc] = await headFiles(t, repo, line, out.layout, ["members.json", "datacite.json"], o);
+      const [members, dc] = await headFilesWith(r, line, out.layout, ["members.json", "datacite.json"]);
       return { label: line.label || "", name: line.name, owner: line.owner, catalogue: true,
                title: dc && dc.titles ? dc.titles[0].title : (line.label || line.name),
                type: "owner catalogue", members: (members && members.members) || [] };
     }))).filter(Boolean);
-  } else {
-    out.keyLog = (await gh.readText(t, repo, "key-log/inventory.json", o)) !== null;
-    out.base = await baseUrl(t, repo, o.fetchImpl);
   }
-  return out;
 }
 
 // Where GitHub Pages will serve the site of a repository not set up, as the

@@ -207,10 +207,10 @@ export function walletHinted(settings, owner = settings && settings.owner) {
 // The wallet W recorded in the archive's osheaf.json as a hint for OWNER, in
 // one commit, as osheaf key wallet --owner OWNER --add W records it:
 // { recorded, commit } (recorded false: hinted already, nothing committed).
-export async function recordWallet({ gh, repo, owner, wallet, cache = new Map(),
+export async function recordWallet({ gh, repo, site = null, owner, wallet, cache = new Map(),
                                      fetchImpl = globalThis.fetch && globalThis.fetch.bind(globalThis) }) {
   const env = core.browserEnvironment({ assets: core.ASSETS, fetch: fetchImpl });
-  return core.directRecordWallet({ repo, github: gh, env, owner, wallet, cache, origin: ORIGIN });
+  return core.directRecordWallet({ repo, github: gh, wordpress: site, env, owner, wallet, cache, origin: ORIGIN });
 }
 
 // The current keys of the archive's default owner that may sign now, and their locks
@@ -348,7 +348,7 @@ export function newRepositoryUrl(wallet) {
 export function walletOf(gh, archiveRepo, wallet) {
   const fetchFresh = (url, init = {}) => gh.fetch(url, { ...init, cache: "no-store" });
   return new core.GitHubWallet(wallet.slice("github:".length), { api: gh.api, fetch: fetchFresh, token: async () =>
-    (typeof gh.token === "function" ? gh.token() : gh.token) }, [archiveRepo]);
+    (typeof gh.token === "function" ? gh.token() : gh.token) }, [archiveRepo].filter(Boolean));
 }
 
 // Where the setup stands: the wallet checked (private, not the archive's,
@@ -503,7 +503,7 @@ async function rotationKeysGiven(files, plan, filesPassphrase, passphrase) {
 // of the key log is made on the head of the archive's branch, verified and
 // committed (core.directRotate). Can be called again after a failure: what
 // is done is not done twice. Gives the new version, with the commit.
-export async function commitNewKey({ gh, repo, pending, state, settings, cache, typed = [], progress = () => {},
+export async function commitNewKey({ gh, repo, site = null, pending, state, settings, cache, typed = [], progress = () => {},
                                      fetchImpl = globalThis.fetch && globalThis.fetch.bind(globalThis) }) {
   if (pending.committed) return pending.committed;
   if (pending.files && !core.checksConfirmed(pending.files, typed)) {
@@ -517,8 +517,9 @@ export async function commitNewKey({ gh, repo, pending, state, settings, cache, 
   schemas ||= await core.schemasOf(core.ASSETS);
   const env = core.browserEnvironment({ assets: core.ASSETS, fetch: fetchImpl });
   const mirror = settings && /^https:\/\//.test(settings.baseUrl || "") ? settings.baseUrl : null;
-  pending.committed = await core.directRotate({ repo, github: gh, env, schemas, plan: pending.plan, signers: pending.signing,
-                                                add: pending.current.did, next: pending.next, mirror, cache, origin: ORIGIN,
+  pending.committed = await core.directRotate({ repo, github: gh, wordpress: site, env, schemas, plan: pending.plan, signers: pending.signing,
+                                                add: pending.current.did, next: pending.next, mirror: site ? null : mirror,
+                                                cache, origin: ORIGIN,
                                                 progress });
   pending.signing = null;
   pending.files = null;
@@ -730,10 +731,12 @@ export function forgetOwner(pending) {
 }
 
 // The signers of an owner the archive hosts (by default its default owner):
-// read from the head of its branch.
-export async function signersOf({ gh, repo, cache, settings, owner = null }) {
+// read from the head of its branch, or from an archive on a WordPress site
+// (SITE, a core.WordPress, wordpress.js).
+export async function signersOf({ gh, repo, site = null, cache, settings, owner = null }) {
   const mirror = settings && /^https:\/\//.test(settings.baseUrl || "") ? settings.baseUrl : null;
-  const storage = await core.GitHubStorage.open(repo, gh, { cache, mirror });
+  const storage = site ? await core.WordPressStorage.open(site, { cache })
+    : await core.GitHubStorage.open(repo, gh, { cache, mirror });
   return core.signers(storage, core.browserEnvironment({ assets: core.ASSETS }), owner);
 }
 
@@ -743,15 +746,16 @@ let schemas = null;
 // ACTING: the acting owner ({ owner, branchFrom, branchLabel }, or none: the
 // owner of the line changed, the default owner for a new one): a new
 // version of another owner's line goes into its branch (core.carryOut).
-export async function write({ gh, repo, operation, fields, files = {}, keys, settings, cache, progress = () => {},
+export async function write({ gh, repo, site = null, operation, fields, files = {}, keys, settings, cache, progress = () => {},
                               acting = null, fetchImpl = globalThis.fetch && globalThis.fetch.bind(globalThis) }) {
   schemas ||= await core.schemasOf(core.ASSETS);
   const env = core.browserEnvironment({ assets: core.ASSETS, keys: keys.byOwner, fetch: fetchImpl });
   const mirror = settings && /^https:\/\//.test(settings.baseUrl || "") ? settings.baseUrl : null;
   const options = acting && acting.owner ? { owner: acting.owner, branchFrom: acting.branchFrom ?? null,
                                              branchLabel: acting.branchLabel || null } : {};
-  return core.directWrite({ repo, github: gh, operation, fields, files, env, schemas, mirror, cache, origin: ORIGIN,
-                            progress, options });
+  // on a WordPress site, the mirror is the archive's own address, which the plugin gives
+  return core.directWrite({ repo, github: gh, wordpress: site, operation, fields, files, env, schemas,
+                            mirror: site ? null : mirror, cache, origin: ORIGIN, progress, options });
 }
 
 export const { WORKFLOW_ONLY } = core;

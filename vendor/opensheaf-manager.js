@@ -1,4 +1,4 @@
-// opensheaf-js c8ee1f494bdee7b3e3c17229f67978f85fb16acf: web/manager.js bundled by tools/bundle.js (GPL-3.0-or-later)
+// opensheaf-js d9202b48bdefcad31382ce9af1b99f5a7db0ab3b: web/manager.js bundled by tools/bundle.js (GPL-3.0-or-later)
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -24229,6 +24229,500 @@ async function oneCommit(repo, github, run, { branch = null, cache = /* @__PURE_
   }
 }
 
+// core/wordpress.js
+init_keys();
+init_crypto();
+init_storage();
+var WordPressError = class extends Error {
+  constructor(message2, status = 0, code = null) {
+    super(message2);
+    this.status = status;
+    this.code = code;
+  }
+};
+var OperationConflict = class extends WordPressError {
+};
+function routeUrl(api, route) {
+  const q = route.indexOf("?");
+  const path = q < 0 ? route : route.slice(0, q), query = q < 0 ? "" : route.slice(q + 1);
+  if (api.includes("rest_route=")) return api + path + (query ? "&" + query : "");
+  return api + path + (query ? "?" + query : "");
+}
+var WordPress = class {
+  constructor({ api, login = null, password = null, fetch: fetch2 = globalThis.fetch?.bind(globalThis) }) {
+    if (!/^https?:\/\//.test(api || "")) throw new WordPressError(`not the address of the plugin's routes: ${api}`);
+    this.api = api.includes("rest_route=") || api.endsWith("/") ? api : api + "/";
+    Object.assign(this, {
+      login,
+      password,
+      fetch: fetch2
+    });
+  }
+  async request(method, route, body = null, { raw = false } = {}) {
+    const headers = {};
+    const password = typeof this.password === "function" ? await this.password() : this.password;
+    if (this.login !== null && password) headers.Authorization = "Basic " + base64(utf8(`${this.login}:${password}`));
+    if (body !== null) headers["Content-Type"] = "application/json";
+    let r;
+    try {
+      r = await this.fetch(routeUrl(this.api, route), {
+        method,
+        headers,
+        cache: "no-store",
+        body: body === null ? void 0 : JSON.stringify(body)
+      });
+    } catch (error) {
+      throw new WordPressError(`WordPress ${route}: ${error.message}`);
+    }
+    if (r.ok && raw) return new Uint8Array(await r.arrayBuffer());
+    const text3 = await r.text();
+    let data2 = null;
+    try {
+      data2 = text3 ? JSON.parse(text3) : null;
+    } catch {
+      data2 = null;
+    }
+    if (!r.ok) {
+      const message2 = `WordPress ${route}: ${data2?.message || text3.slice(0, 200) || r.status}`;
+      throw new (data2?.code === "opensheaf_conflict" ? OperationConflict : WordPressError)(message2, r.status, data2?.code ?? null);
+    }
+    return data2;
+  }
+};
+var INVENTORY = /^inventory\.json(\.[a-z0-9]+)?$/;
+var VERSION = /^v[1-9][0-9]*$/;
+function writeOrder(paths, { storageRoot = "ocfl", isObject: isObject2 = () => false } = {}) {
+  const prefix = storageRoot ? storageRoot + "/" : "";
+  const keyOf2 = (p) => {
+    if (p === "opensheaf.json") return [
+      3,
+      "",
+      0,
+      p
+    ];
+    if (!p.startsWith(prefix)) return [
+      2,
+      "",
+      0,
+      p
+    ];
+    const segments = p.slice(prefix.length).split("/");
+    for (let k = 1; k < segments.length; k++) {
+      const root = segments.slice(0, k).join("/");
+      if (!isObject2(prefix + root)) continue;
+      const rest = segments.slice(k);
+      let rank = 0;
+      if (VERSION.test(rest[0]) && rest.length > 1) rank = rest.length === 2 && INVENTORY.test(rest[1]) ? 2 : 1;
+      else if (rest[0] === "extensions") rank = 3;
+      else if (INVENTORY.test(rest[0])) rank = 4;
+      return [
+        1,
+        root,
+        rank,
+        p
+      ];
+    }
+    return segments.length === 1 ? [
+      0,
+      "",
+      0,
+      p
+    ] : [
+      2,
+      "",
+      0,
+      p
+    ];
+  };
+  const keyed = paths.map((p) => [
+    keyOf2(p),
+    p
+  ]);
+  keyed.sort(([a], [b]) => a[0] - b[0] || compareText(a[1], b[1]) || a[2] - b[2] || compareText(a[3], b[3]));
+  return keyed.map(([, p]) => p);
+}
+async function digestHex(bytes) {
+  return hex(await sha256(bytes));
+}
+function encodePath2(path) {
+  return path.split("/").map(encodeURIComponent).join("/");
+}
+var WordPressStorage = class _WordPressStorage {
+  static async open(wordpress, { cache = /* @__PURE__ */ new Map(), mirror = true } = {}) {
+    const s = new _WordPressStorage(wordpress, {
+      cache
+    });
+    await s.readArchive(mirror);
+    return s;
+  }
+  constructor(wordpress, { cache = /* @__PURE__ */ new Map() } = {}) {
+    Object.assign(this, {
+      wordpress,
+      cache
+    });
+    this.base = /* @__PURE__ */ new Map();
+    this.files = /* @__PURE__ */ new Map();
+    this.dirs = /* @__PURE__ */ new Map([
+      [
+        "",
+        /* @__PURE__ */ new Map()
+      ]
+    ]);
+    this.reads = {
+      cache: 0,
+      mirror: 0,
+      api: 0
+    };
+    this.uploads = 0;
+  }
+  async readArchive(mirror) {
+    const a = await this.wordpress.request("GET", "archive");
+    if (!a || !Number.isInteger(a.revision) || !Array.isArray(a.files)) {
+      throw new WordPressError("WordPress archive: not the answer of the OpenSheaf plugin");
+    }
+    this.revision = a.revision;
+    this.address = a.base ?? null;
+    this.maxPiece = Number.isInteger(a.maxPiece) && a.maxPiece > 0 ? a.maxPiece : 1 << 20;
+    const m = mirror === true ? this.address : mirror;
+    this.mirror = m ? m.endsWith("/") ? m : m + "/" : null;
+    this.base = /* @__PURE__ */ new Map();
+    for (const f of a.files) this.base.set(checkPath(f.path), {
+      sha256: f.sha256,
+      size: f.size
+    });
+    this.where();
+    this.files = /* @__PURE__ */ new Map();
+    this.dirs = /* @__PURE__ */ new Map([
+      [
+        "",
+        /* @__PURE__ */ new Map()
+      ]
+    ]);
+    for (const [path, e] of this.base) this.put(path, {
+      ...e
+    });
+  }
+  put(path, entry) {
+    this.files.set(path, entry);
+    let p = path, kind = "file";
+    for (; ; ) {
+      const parent = parentOf(p), name2 = p.slice(parent ? parent.length + 1 : 0);
+      const fresh = !this.dirs.has(parent);
+      if (fresh) this.dirs.set(parent, /* @__PURE__ */ new Map());
+      this.dirs.get(parent).set(name2, kind);
+      if (!fresh || parent === "") return;
+      p = parent;
+      kind = "dir";
+    }
+  }
+  drop(path) {
+    this.files.delete(path);
+    let p = path;
+    while (p) {
+      const parent = parentOf(p), entries = this.dirs.get(parent);
+      entries.delete(p.slice(parent ? parent.length + 1 : 0));
+      if (entries.size || parent === "") return;
+      this.dirs.delete(parent);
+      p = parent;
+    }
+  }
+  async read(path) {
+    checkPath(path);
+    const e = this.files.get(path);
+    if (!e) return null;
+    if (e.bytes) return e.bytes.slice();
+    return (await this.blob(e.sha256, path)).slice();
+  }
+  async write(path, bytes, { exclusive = false } = {}) {
+    checkPath(path);
+    if (exclusive && this.files.has(path)) throw new StorageError(`${path} exists already`);
+    if (this.dirs.has(path)) throw new StorageError(`${path} is a folder`);
+    for (let p = parentOf(path); p; p = parentOf(p)) {
+      if (this.files.has(p)) throw new StorageError(`${p} is a file`);
+    }
+    this.put(path, {
+      bytes: Uint8Array.from(bytes),
+      sha256: null,
+      size: bytes.length
+    });
+  }
+  async kind(path) {
+    checkPath(path, {
+      folder: true
+    });
+    if (this.dirs.has(path)) return "dir";
+    return this.files.has(path) ? "file" : null;
+  }
+  async list(path) {
+    checkPath(path, {
+      folder: true
+    });
+    const entries = this.dirs.get(path);
+    if (!entries) return null;
+    return [
+      ...entries
+    ].map(([name2, kind]) => ({
+      name: name2,
+      kind
+    })).sort((a, b) => compareText(a.name, b.name));
+  }
+  async rename(from, to) {
+    checkPath(from);
+    checkPath(to);
+    const what = await this.kind(from);
+    if (!what) throw new StorageError(`no ${from} to move`);
+    if (this.dirs.has(to)) throw new StorageError(`${to} exists already`);
+    if (what === "file") {
+      const e = this.files.get(from);
+      this.drop(from);
+      if (this.files.has(to)) this.drop(to);
+      this.put(to, e);
+      return;
+    }
+    for (const k of [
+      ...this.files.keys()
+    ]) {
+      if (k.startsWith(from + "/")) {
+        const e = this.files.get(k);
+        this.drop(k);
+        this.put(to + k.slice(from.length), e);
+      }
+    }
+  }
+  async remove(path) {
+    checkPath(path);
+    if (this.dirs.has(path)) throw new StorageError(`${path} is a folder that is not empty`);
+    if (this.files.has(path)) this.drop(path);
+  }
+  async size(path) {
+    const e = this.files.get(checkPath(path));
+    return e ? e.size : null;
+  }
+  where() {
+    this.held = /* @__PURE__ */ new Map();
+    for (const [path, e] of this.base) if (!this.held.has(e.sha256)) this.held.set(e.sha256, path);
+  }
+  async blob(digest, wanted) {
+    const path = this.base.get(wanted)?.sha256 === digest ? wanted : this.held.get(digest);
+    if (path === void 0) throw new WordPressError(`WordPress: no file of the archive holds ${wanted}`);
+    const known = this.cache.get(digest);
+    if (known) {
+      this.reads.cache++;
+      return known;
+    }
+    let bytes = null;
+    if (this.mirror) {
+      try {
+        const r = await this.wordpress.fetch(this.mirror + encodePath2(path), {
+          cache: "no-store",
+          credentials: "omit"
+        });
+        if (r.ok) {
+          const got = new Uint8Array(await r.arrayBuffer());
+          if (await digestHex(got) === digest) bytes = got;
+        }
+      } catch {
+        bytes = null;
+      }
+      if (bytes) this.reads.mirror++;
+    }
+    if (!bytes) {
+      bytes = await this.wordpress.request("GET", `file?path=${encodeURIComponent(path)}`, null, {
+        raw: true
+      });
+      if (await digestHex(bytes) !== digest) throw new WordPressError(`WordPress: ${path} read is not the file listed`);
+      this.reads.api++;
+    }
+    this.cache.set(digest, bytes);
+    return bytes;
+  }
+  async prefetch({ maxSize = 1 << 20, skip = () => false, concurrency = 6 } = {}) {
+    const todo = /* @__PURE__ */ new Map();
+    for (const [path, e] of this.base) {
+      if (this.cache.has(e.sha256) || todo.has(e.sha256) || e.size > maxSize || skip(path, e.size)) continue;
+      todo.set(e.sha256, path);
+    }
+    await inTurn([
+      ...todo
+    ], async ([digest, path]) => {
+      try {
+        await this.blob(digest, path);
+      } catch {
+      }
+    }, concurrency);
+    return todo.size;
+  }
+  async changes() {
+    const changed = [], removed2 = [];
+    for (const [path, e] of this.files) {
+      if (e.bytes && e.sha256 === null) e.sha256 = await digestHex(e.bytes);
+      const b = this.base.get(path);
+      if (!b || b.sha256 !== e.sha256) changed.push({
+        path,
+        ...e
+      });
+    }
+    for (const [path, b] of this.base) if (!this.files.has(path)) removed2.push({
+      path,
+      ...b
+    });
+    const order = (a, b) => compareText(a.path, b.path);
+    return {
+      changed: changed.sort(order),
+      removed: removed2.sort(order)
+    };
+  }
+  async storageRoot() {
+    try {
+      const doc = JSON.parse(new TextDecoder().decode(await this.read("opensheaf.json")));
+      return typeof doc?.storageRoot === "string" ? doc.storageRoot : "ocfl";
+    } catch {
+      return "ocfl";
+    }
+  }
+  async cacheHeaders(paths, storageRoot) {
+    const headers = {}, ids = /* @__PURE__ */ new Map();
+    const prefix = storageRoot ? storageRoot + "/" : "";
+    for (const p of paths) {
+      if (!p.startsWith(prefix)) continue;
+      const segments = p.split("/"), first = storageRoot ? storageRoot.split("/").length + 1 : 1;
+      for (let k = first; k < segments.length - 1; k++) {
+        const root = segments.slice(0, k).join("/");
+        if (!this.files.has(`${root}/0=ocfl_object_1.1`)) continue;
+        if (!VERSION.test(segments[k])) break;
+        if (!ids.has(root)) {
+          let id2 = null;
+          try {
+            id2 = JSON.parse(new TextDecoder().decode(await this.read(`${root}/inventory.json`))).id;
+          } catch {
+            id2 = null;
+          }
+          ids.set(root, id2);
+        }
+        const id = ids.get(root);
+        if (typeof id === "string" && !id.startsWith("sheaf:draft:")) headers[p] = {
+          immutable: true
+        };
+        break;
+      }
+    }
+    return headers;
+  }
+  async commit(message2 = null, { headers = {} } = {}) {
+    const { changed, removed: removed2 } = await this.changes();
+    if (!changed.length && !removed2.length) return null;
+    const op = "op" + hex(crypto.getRandomValues(new Uint8Array(12)));
+    const storageRoot = await this.storageRoot();
+    const isObject2 = (dir) => this.files.has(`${dir}/0=ocfl_object_1.1`);
+    const order = writeOrder(changed.map((e) => e.path), {
+      storageRoot,
+      isObject: isObject2
+    });
+    const byPath = new Map(changed.map((e) => [
+      e.path,
+      e
+    ]));
+    for (const e of changed) if (!e.bytes) e.bytes = await this.read(e.path);
+    await this.upload(op, order.map((p) => byPath.get(p)));
+    const given = {
+      ...await this.cacheHeaders(order, storageRoot)
+    };
+    for (const [p, h] of Object.entries(headers)) if (byPath.has(p)) given[p] = {
+      ...given[p] || {},
+      ...h
+    };
+    let done;
+    try {
+      done = await this.wordpress.request("POST", "apply", {
+        id: op,
+        base: this.revision,
+        write: changed.map((e) => ({
+          path: e.path,
+          size: e.bytes.length,
+          sha256: e.sha256
+        })),
+        order,
+        remove: removed2.map((e) => e.path),
+        headers: given
+      });
+    } catch (error) {
+      await this.wordpress.request("DELETE", `upload/${op}`).catch(() => null);
+      throw error;
+    }
+    for (const e of changed) this.cache.set(e.sha256, e.bytes);
+    this.revision = done.revision;
+    this.base = new Map([
+      ...this.files
+    ].map(([path, e]) => [
+      path,
+      {
+        sha256: e.sha256,
+        size: e.size
+      }
+    ]));
+    this.where();
+    for (const e of this.files.values()) delete e.bytes;
+    return {
+      revision: done.revision,
+      changed: changed.length,
+      removed: removed2.length
+    };
+  }
+  async upload(op, entries) {
+    let pieces = [], room = this.maxPiece;
+    const send = async () => {
+      if (!pieces.length) return;
+      await this.wordpress.request("POST", "upload", {
+        op,
+        pieces
+      });
+      this.uploads++;
+      pieces = [];
+      room = this.maxPiece;
+    };
+    for (const e of entries) {
+      let offset = 0;
+      do {
+        if (room <= 0 || room < this.maxPiece && e.bytes.length - offset > room) await send();
+        const end2 = Math.min(e.bytes.length, offset + room);
+        pieces.push({
+          path: e.path,
+          offset,
+          data: base64(e.bytes.subarray(offset, end2))
+        });
+        room -= end2 - offset;
+        offset = end2;
+      } while (offset < e.bytes.length);
+    }
+    await send();
+  }
+};
+async function oneOperation(wordpress, run, { cache = /* @__PURE__ */ new Map(), mirror = true, attempts = 3, prepare: prepare2 = null } = {}) {
+  for (let k = 1; ; k++) {
+    const storage = await WordPressStorage.open(wordpress, {
+      cache,
+      mirror
+    });
+    if (prepare2) await prepare2(storage);
+    const { message: message2, ...rest } = await run(storage);
+    if (message2 === null || message2 === void 0) return {
+      ...rest,
+      commit: null,
+      storage
+    };
+    try {
+      return {
+        ...rest,
+        commit: await storage.commit(message2),
+        storage,
+        attempts: k
+      };
+    } catch (error) {
+      if (!(error instanceof OperationConflict) || k >= attempts) throw error;
+    }
+  }
+}
+
 // core/requests.js
 init_folder();
 init_deposit();
@@ -26400,7 +26894,7 @@ function logicalPathMap(inventory, version) {
   }
   return out;
 }
-var INVENTORY = "inventory.json";
+var INVENTORY2 = "inventory.json";
 var REGISTERED_OBJECT_EXTENSIONS = [
   "0001-digest-algorithms",
   "0002-flat-direct-storage-layout",
@@ -26502,11 +26996,11 @@ var ObjectValidator = class {
         });
       }
     }
-    if (!await fs.exists(INVENTORY)) {
+    if (!await fs.exists(INVENTORY2)) {
       this.log.error("E063");
       throw new Abort();
     }
-    const [inventory, inv] = await this.validateInventory(INVENTORY);
+    const [inventory, inv] = await this.validateInventory(INVENTORY2);
     const inventoryIsValid = this.log.numErrors === 0;
     this.rootInvValidator = inv;
     const all = inv.allVersions;
@@ -26514,7 +27008,7 @@ var ObjectValidator = class {
     this.contentDirectory = inv.contentDirectory;
     this.contentDirectorySet = inv.contentDirectorySet;
     this.digestAlgorithm = inv.digestAlgorithm;
-    await this.validateInventoryDigest(INVENTORY, this.digestAlgorithm);
+    await this.validateInventoryDigest(INVENTORY2, this.digestAlgorithm);
     await this.validateObjectRoot(all, names);
     const [priorManifest, priorFixity] = await this.validateVersionInventories(all);
     if (inventoryIsValid) await this.validateContent(inventory, all, priorManifest, priorFixity);
@@ -26621,14 +27115,14 @@ var ObjectValidator = class {
     }
     const m = new RegExp(`^([\\p{L}\\p{N}_]+)[${PY_SPACE2}]+([^${PY_SPACE2}]+)[${PY_SPACE2}]*$`, "u").exec(line);
     if (!m) throw new DigestFileError(`Bad inventory digest file ${sidecar2}, wrong format`);
-    if (m[2] !== INVENTORY) throw new DigestFileError(`Bad inventory name in inventory digest file ${sidecar2}`);
+    if (m[2] !== INVENTORY2) throw new DigestFileError(`Bad inventory name in inventory digest file ${sidecar2}`);
     return m[1];
   }
   async validateObjectRoot(versionDirs, alreadyChecked) {
     const expected = [
       `0=ocfl_object_${this.specVersion}`,
-      INVENTORY,
-      `${INVENTORY}.${this.digestAlgorithm}`
+      INVENTORY2,
+      `${INVENTORY2}.${this.digestAlgorithm}`
     ];
     for (const { name: name2, type } of await this.fs.listdir("")) {
       if (type === "file") {
@@ -26681,7 +27175,7 @@ var ObjectValidator = class {
       byDigest.get(digest).push(versionDir);
     };
     for (const versionDir of versionDirs) {
-      const file = `${versionDir}/${INVENTORY}`;
+      const file = `${versionDir}/${INVENTORY2}`;
       if (!await this.fs.exists(file)) {
         this.log.warning("W010", {
           where: versionDir
@@ -26690,22 +27184,22 @@ var ObjectValidator = class {
       }
       let thisSpecVersion;
       if (versionDir === last) {
-        if (!await this.filesIdentical(file, INVENTORY)) {
+        if (!await this.filesIdentical(file, INVENTORY2)) {
           this.log.error("E064", {
-            root_inv_file: INVENTORY,
+            root_inv_file: INVENTORY2,
             inv_file: file
           });
         } else {
           await this.validateInventoryDigest(file, this.digestAlgorithm, versionDir);
         }
-        this.inventoryDigestFiles.set(versionDir, `${INVENTORY}.${this.digestAlgorithm}`);
+        this.inventoryDigestFiles.set(versionDir, `${INVENTORY2}.${this.digestAlgorithm}`);
         thisSpecVersion = this.specVersion;
       } else {
         const [versionInventory, inv] = await this.validateInventory(file, versionDir);
         thisSpecVersion = inv.specVersion;
         const alg = inv.digestAlgorithm;
         await this.validateInventoryDigest(file, alg, versionDir);
-        this.inventoryDigestFiles.set(versionDir, `${INVENTORY}.${alg}`);
+        this.inventoryDigestFiles.set(versionDir, `${INVENTORY2}.${alg}`);
         if (this.id && has(versionInventory, "id") && !pyEq(get(versionInventory, "id"), this.id)) {
           this.log.error("E037b", {
             where: versionDir,
@@ -26804,7 +27298,7 @@ var ObjectValidator = class {
         continue;
       }
       for (const { name: entry } of await this.fs.listdir(versionDir)) {
-        if (entry === INVENTORY || entry === this.inventoryDigestFiles.get(versionDir)) continue;
+        if (entry === INVENTORY2 || entry === this.inventoryDigestFiles.get(versionDir)) continue;
         if (entry === this.contentDirectory) {
           const contentPath3 = `${versionDir}/${this.contentDirectory}`;
           let files = 0;
@@ -29510,14 +30004,18 @@ async function holdingWallet(wallets, owner) {
   }
   return null;
 }
-async function directRecordWallet({ repo, github, env, owner, wallet, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", attempts = 3 }) {
+async function directRecordWallet({ repo, github, wordpress = null, env, owner, wallet, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", attempts = 3 }) {
   const said = [];
   const quiet = {
     ...env,
     out: (l) => said.push(l),
     err: (l) => said.push(l)
   };
-  const done = await oneCommit(repo, github, async (storage) => {
+  const done = await onePlace({
+    repo,
+    github,
+    wordpress
+  }, async (storage) => {
     said.length = 0;
     const f = await ArchiveFolder.open(storage, quiet);
     try {
@@ -29680,10 +30178,14 @@ async function rotateAdding(storage, env, plan, signers2, { add: add2, next, cre
     threshold: v.keys.threshold
   };
 }
-async function directRotate({ repo, github, env, schemas: schemas2, plan, signers: signers2, add: add2, next, created = null, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", progress = () => {
+async function directRotate({ repo, github, wordpress = null, env, schemas: schemas2, plan, signers: signers2, add: add2, next, created = null, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", progress = () => {
 }, attempts = 3 }) {
   created ||= env.now();
-  const done = await oneCommit(repo, github, async (storage) => {
+  const done = await onePlace({
+    repo,
+    github,
+    wordpress
+  }, async (storage) => {
     progress("carrying out");
     let v;
     try {
@@ -29871,12 +30373,26 @@ async function storeSecret(github, repo, name2, value) {
     key_id: pk.key_id
   });
 }
+function onePlace({ repo = null, github = null, wordpress = null }, run, { mirror = null, ...rest } = {}) {
+  if (wordpress) return oneOperation(wordpress, run, {
+    mirror: mirror ?? true,
+    ...rest
+  });
+  return oneCommit(repo, github, run, {
+    mirror,
+    ...rest
+  });
+}
 function prefetched(path, size = null) {
   return size !== null && size < 4096 || path === "osheaf.json" || path === "opensheaf.json" || path.startsWith("collections/") || path.startsWith("templates/") || path.startsWith("ocfl/") && /\.(json|sha512)$/.test(path) || path.startsWith("ocfl/") && !path.includes("/content/");
 }
-async function directWrite({ repo, github, operation, fields, files = {}, env, schemas: schemas2, assets = null, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", progress = () => {
+async function directWrite({ repo, github, wordpress = null, operation, fields, files = {}, env, schemas: schemas2, assets = null, mirror = null, cache = /* @__PURE__ */ new Map(), origin = "the OpenSheaf manager", progress = () => {
 }, attempts = 3, options = {}, after = null }) {
-  const done = await oneCommit(repo, github, async (storage) => {
+  const done = await onePlace({
+    repo,
+    github,
+    wordpress
+  }, async (storage) => {
     progress("carrying out");
     const answer = await carryOut(storage, env, operation, fields, files, {
       origin,
@@ -30138,6 +30654,7 @@ export {
   NEW_PAPER,
   NEW_VERSION,
   OPERATIONS,
+  OperationConflict,
   OwnerError,
   PASSKEY_RP,
   POPUP,
@@ -30153,6 +30670,9 @@ export {
   UnlockFailed,
   WORKFLOW_ONLY,
   WalletError,
+  WordPress,
+  WordPressError,
+  WordPressStorage,
   browserEnvironment,
   carryOut,
   checkPassphrase,
@@ -30176,6 +30696,8 @@ export {
   newKeys,
   newOwnerKeys,
   oneCommit,
+  oneOperation,
+  onePlace,
   openLocks,
   openPopupAnswer,
   openPopupAnswers,
@@ -30209,7 +30731,9 @@ export {
   walletEntries2 as walletEntries,
   hints as walletHints,
   walletLocks,
-  walletRotationKeys
+  walletRotationKeys,
+  routeUrl as wordpressRouteUrl,
+  writeOrder
 };
 /*!
  * hash-wasm (https://www.npmjs.com/package/hash-wasm)
