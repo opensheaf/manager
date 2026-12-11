@@ -14,11 +14,14 @@
 //    site as the user made for the manager (the role "OpenSheaf Manager"),
 //    and approves; WordPress makes an application password for this page,
 //    named for it (APP_ID, which the plugin knows, keeps it to its routes),
-//    and comes back here with the login and the password in the address.
+//    and sends the login and the password to the plugin's route connect,
+//    which sends them on here in the fragment of the address: never in a
+//    request to this page's host, whose logs could keep them.
 // 3. fromReturn(): this page takes them out of its address at once
 //    (history.replaceState), so that they stay in no history and no
 //    bookmark, and keeps them in this tab only (sessionStorage), as the
-//    GitHub token: never in the browser's lasting storage.
+//    GitHub token: never in the browser's lasting storage. A password in
+//    the query string (sent to this page's host) is not taken.
 // 4. introspect(): the password's uuid, to revoke it at the end.
 // 5. disconnect(): the password revoked at the site (application passwords
 //    never expire), and forgotten here.
@@ -83,29 +86,38 @@ export async function discover(typed, { fetchImpl = globalThis.fetch && globalTh
   return { site, root, api: `${root}${NAMESPACE}/`, authorize };
 }
 
-// The page that authorises this page, coming back to RETURNTO either way.
+// The page that authorises this page. Approved, WordPress goes to the
+// plugin's route connect, which comes back to RETURNTO with the answer in
+// the fragment; refused, it comes back to RETURNTO itself (nothing secret).
 export function authorizeUrl(found, returnTo) {
+  const relay = new URL(core.wordpressRouteUrl(found.api, "connect"));
+  relay.searchParams.set("to", returnTo);
   const u = new URL(found.authorize);
   u.searchParams.set("app_name", APP_NAME);
   u.searchParams.set("app_id", APP_ID);
-  u.searchParams.set("success_url", returnTo);
+  u.searchParams.set("success_url", relay.toString());
   u.searchParams.set("reject_url", returnTo);
   return u.toString();
 }
 
 // The answer of the authorisation, in this page's address: { site, login,
-// password } (approved), { rejected: true }, or null (not an answer). CLEAN
-// is the address without the answer's parameters.
+// password } (approved, from the fragment), { rejected: true } (refused, or
+// a password in the query string, which went to this page's host and is
+// not taken: exposed is then true), or null (not an answer). CLEAN is the
+// address without the answer.
 export function fromReturn(href) {
   const u = new URL(href);
   const p = u.searchParams;
+  const h = new URLSearchParams(u.hash.slice(1));
   const names = ["site_url", "user_login", "password", "success"];
-  if (!names.some((n) => p.has(n))) return null;
-  const site = p.get("site_url"), login = p.get("user_login"), password = p.get("password");
-  const rejected = p.get("success") === "false" || !password || !login;
+  const inQuery = names.some((n) => p.has(n)), inHash = ["user_login", "password"].some((n) => h.has(n));
+  if (!inQuery && !inHash) return null;
+  const exposed = p.has("password");
   for (const n of names) p.delete(n);
-  const clean = u.pathname + (p.toString() ? `?${p}` : "") + u.hash;
-  if (rejected) return { rejected: true, clean };
+  const clean = u.pathname + (p.toString() ? `?${p}` : "") + (inHash ? "" : u.hash);
+  const site = h.get("site_url"), login = h.get("user_login"), password = h.get("password");
+  if (exposed) return { rejected: true, exposed: true, clean };
+  if (!inHash || !password || !login) return { rejected: true, clean };
   return { site: site ? siteAddress(site) : null, login, password, clean };
 }
 

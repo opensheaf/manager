@@ -68,19 +68,28 @@ test("discovery: the REST API, with pretty permalinks or without; the plugin and
 });
 
 test("the authorisation: its address, and its answer taken out of this page's address", () => {
-  const u = new URL(authorizeUrl({ authorize: AUTHORIZE }, "https://manager.opensheaf.org/"));
+  const u = new URL(authorizeUrl({ authorize: AUTHORIZE, api: `${SITE}wp-json/opensheaf/v1/` }, "https://manager.opensheaf.org/"));
   assert.equal(u.origin + u.pathname, AUTHORIZE);
   assert.equal(u.searchParams.get("app_id"), APP_ID);
   assert.equal(u.searchParams.get("app_name"), "OpenSheaf Manager");
-  assert.equal(u.searchParams.get("success_url"), "https://manager.opensheaf.org/");
+  // approved: through the plugin's route, which sends the answer on in the fragment
+  assert.equal(u.searchParams.get("success_url"), `${SITE}wp-json/opensheaf/v1/connect?to=${encodeURIComponent("https://manager.opensheaf.org/")}`);
   assert.equal(u.searchParams.get("reject_url"), "https://manager.opensheaf.org/");
+  const plain = new URL(authorizeUrl({ authorize: AUTHORIZE, api: `${SITE}?rest_route=/opensheaf/v1/` }, "https://manager.opensheaf.org/"));
+  const relay = new URL(plain.searchParams.get("success_url"));
+  assert.equal(relay.origin + relay.pathname, SITE);
+  assert.equal(relay.searchParams.get("rest_route"), "/opensheaf/v1/connect");
+  assert.equal(relay.searchParams.get("to"), "https://manager.opensheaf.org/");
 
   assert.equal(fromReturn("https://manager.opensheaf.org/#repo=a/b"), null);
-  const back = fromReturn(`https://manager.opensheaf.org/?site_url=${encodeURIComponent("https://site.example/blog")}` +
-                          "&user_login=manager&password=abcd%20efgh&keep=1#repo=a/b");
-  assert.deepEqual(back, { site: SITE, login: "manager", password: "abcd efgh", clean: "/?keep=1#repo=a/b" });
+  const back = fromReturn(`https://manager.opensheaf.org/?keep=1#site_url=${encodeURIComponent("https://site.example/blog")}` +
+                          "&user_login=manager&password=abcd%20efgh");
+  assert.deepEqual(back, { site: SITE, login: "manager", password: "abcd efgh", clean: "/?keep=1" });
   assert.deepEqual(fromReturn("https://manager.opensheaf.org/?success=false"), { rejected: true, clean: "/" });
-  assert.deepEqual(fromReturn("https://manager.opensheaf.org/?site_url=x&user_login=manager"), { rejected: true, clean: "/" });
+  assert.deepEqual(fromReturn("https://manager.opensheaf.org/#site_url=x&user_login=manager"), { rejected: true, clean: "/" });
+  // a password sent to this page's host, in the query string: not taken
+  assert.deepEqual(fromReturn("https://manager.opensheaf.org/?site_url=x&user_login=manager&password=p#repo=a/b"),
+                   { rejected: true, exposed: true, clean: "/#repo=a/b" });
 });
 
 test("the connection kept for the tab; the password's uuid; revoked at the end", async () => {

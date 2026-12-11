@@ -463,6 +463,12 @@ async function siteReturn() {
     asked = JSON.parse(sessionStorage.getItem(SITE_ASKED) || "null");
     sessionStorage.removeItem(SITE_ASKED);
   } catch (_) { asked = null; }
+  if (back.exposed) {
+    message("bad", "The site sent its password in this page's address, where this page's host could log it, so it was " +
+      "not used: update the OpenSheaf plugin on the site, and remove the password \"OpenSheaf Manager\" from your profile " +
+      "there (Application Passwords).");
+    return null;
+  }
   if (back.rejected) { message("info", "The site was not connected: the connection was not approved."); return null; }
   if (!asked || asked.site !== back.site) {
     message("bad", "This page did not ask to connect that site: nothing was connected. Connect a site from the form.");
