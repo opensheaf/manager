@@ -1,4 +1,4 @@
-// opensheaf-js 53d74b2e3d199cdf1efdc1f331c59bd709fe2e9a: web/manager.js bundled by tools/bundle.js (GPL-3.0-or-later)
+// opensheaf-js 3a161b89dfa451891336f70ee4f2daafea842cc1: web/manager.js bundled by tools/bundle.js (GPL-3.0-or-later)
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -24234,10 +24234,11 @@ init_keys();
 init_crypto();
 init_storage();
 var WordPressError = class extends Error {
-  constructor(message2, status = 0, code = null) {
+  constructor(message2, status = 0, code = null, data2 = null) {
     super(message2);
     this.status = status;
     this.code = code;
+    this.data = data2;
   }
 };
 var OperationConflict = class extends WordPressError {
@@ -24284,7 +24285,7 @@ var WordPress = class {
     }
     if (!r.ok) {
       const message2 = `WordPress ${route}: ${data2?.message || text3.slice(0, 200) || r.status}`;
-      throw new (data2?.code === "opensheaf_conflict" ? OperationConflict : WordPressError)(message2, r.status, data2?.code ?? null);
+      throw new (data2?.code === "opensheaf_conflict" ? OperationConflict : WordPressError)(message2, r.status, data2?.code ?? null, data2?.data ?? null);
     }
     return data2;
   }
@@ -24383,6 +24384,7 @@ var WordPressStorage = class _WordPressStorage {
     this.revision = a.revision;
     this.address = a.base ?? null;
     this.maxPiece = Number.isInteger(a.maxPiece) && a.maxPiece > 0 ? a.maxPiece : 1 << 20;
+    this.maxPieces = Number.isInteger(a.maxPieces) && a.maxPieces > 0 ? a.maxPieces : 1e3;
     const m = mirror === true ? this.address : mirror;
     this.mirror = m ? m.endsWith("/") ? m : m + "/" : null;
     this.base = /* @__PURE__ */ new Map();
@@ -24623,7 +24625,6 @@ var WordPressStorage = class _WordPressStorage {
       e
     ]));
     for (const e of changed) if (!e.bytes) e.bytes = await this.read(e.path);
-    await this.upload(op, order.map((p) => byPath.get(p)));
     const given = {
       ...await this.cacheHeaders(order, storageRoot)
     };
@@ -24633,7 +24634,8 @@ var WordPressStorage = class _WordPressStorage {
     };
     let done;
     try {
-      done = await this.wordpress.request("POST", "apply", {
+      await this.upload(op, order.map((p) => byPath.get(p)));
+      done = await this.again(() => this.wordpress.request("POST", "apply", {
         id: op,
         base: this.revision,
         write: changed.map((e) => ({
@@ -24644,6 +24646,11 @@ var WordPressStorage = class _WordPressStorage {
         order,
         remove: removed2.map((e) => e.path),
         headers: given
+      })).catch((error) => {
+        if (error.code === "opensheaf_applied" && Number.isInteger(error.data?.revision)) return {
+          revision: error.data.revision
+        };
+        throw error;
       });
     } catch (error) {
       await this.wordpress.request("DELETE", `upload/${op}`).catch(() => null);
@@ -24668,14 +24675,36 @@ var WordPressStorage = class _WordPressStorage {
       removed: removed2.length
     };
   }
+  // A request sent again, twice at most, when its answer never came or a
+  // proxy cut it.
+  async again(send, waits = this.waits ?? [
+    1e3,
+    3e3
+  ]) {
+    for (let k = 0; ; k++) {
+      try {
+        return await send();
+      } catch (error) {
+        const lost = error instanceof WordPressError && [
+          0,
+          502,
+          503,
+          504
+        ].includes(error.status);
+        if (!lost || k >= waits.length) throw error;
+        await new Promise((resolve) => setTimeout(resolve, waits[k]));
+      }
+    }
+  }
   async upload(op, entries) {
     let pieces = [], room = this.maxPiece;
     const send = async () => {
       if (!pieces.length) return;
-      await this.wordpress.request("POST", "upload", {
+      const body = {
         op,
         pieces
-      });
+      };
+      await this.again(() => this.wordpress.request("POST", "upload", body));
       this.uploads++;
       pieces = [];
       room = this.maxPiece;
@@ -24683,7 +24712,7 @@ var WordPressStorage = class _WordPressStorage {
     for (const e of entries) {
       let offset = 0;
       do {
-        if (room <= 0 || room < this.maxPiece && e.bytes.length - offset > room) await send();
+        if (room <= 0 || pieces.length >= this.maxPieces || room < this.maxPiece && e.bytes.length - offset > room) await send();
         const end2 = Math.min(e.bytes.length, offset + room);
         pieces.push({
           path: e.path,
